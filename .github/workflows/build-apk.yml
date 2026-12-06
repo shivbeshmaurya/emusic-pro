@@ -1,1 +1,178 @@
+name: Build APK
 
+on:
+  workflow_dispatch:        # Actions tab -> "Run workflow" button
+    inputs:
+      no_shrink:
+        description: 'Turn ON if songs/videos do not play or the app crashes (APK gets bigger)'
+        type: boolean
+        default: false
+  push:
+    tags: ['v*']            # v1.0, v1.1 ... creating a tag also creates a Release
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the source folder (if zips exist, open the newest version)
+        run: |
+          set -e
+          if ls ./*.zip >/dev/null 2>&1; then
+            Z=$(ls ./*.zip | sort -V | tail -n1)
+            echo "Zip: $Z"
+            rm -rf _unz && mkdir _unz
+            unzip -q -o "$Z" -d _unz
+            PUB=$(find _unz -name pubspec.yaml -not -path '*/build_app/*' | head -n1)
+          else
+            PUB=$(find . -name pubspec.yaml -not -path './build_app/*' -not -path './_unz/*' | head -n1)
+          fi
+          if [ -z "$PUB" ]; then echo "pubspec.yaml not found"; exit 1; fi
+          echo "SRC=$(dirname "$PUB")" >> "$GITHUB_ENV"
+          echo "Source: $(dirname "$PUB")"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'   # AGP 8.x version - newer Flutter (AGP 9) does not work with these plugins yet
+          channel: stable
+          cache: true
+
+      - name: Create the Flutter Android project and copy our files
+        run: |
+          flutter create --org com.entrepreneurs --project-name emusic --platforms=android build_app
+          APP=build_app
+          cp "$SRC/pubspec.yaml" "$APP/pubspec.yaml"
+          rm -rf "$APP/lib" "$APP/test"
+          cp -r "$SRC/lib" "$APP/lib"
+          cp -r "$SRC/assets" "$APP/assets"
+          cp -r "$SRC/android/res/." "$APP/android/app/src/main/res/"
+          find "$APP/android/app/src/main/kotlin" -name 'MainActivity.kt' -delete
+          mkdir -p "$APP/android/app/src/main/kotlin/com/entrepreneurs/emusic"
+          cp "$SRC/android/MainActivity.kt" "$APP/android/app/src/main/kotlin/com/entrepreneurs/emusic/MainActivity.kt"
+          cp "$SRC/android/AndroidManifest.xml" "$APP/android/app/src/main/AndroidManifest.xml"
+
+      - name: minSdk 21 + multidex (older Android phones too)
+        run: |
+          F=$(ls build_app/android/app/build.gradle.kts build_app/android/app/build.gradle 2>/dev/null | head -n1)
+          echo "Gradle file: $F"
+          if [[ "$F" == *.kts ]]; then
+            sed -i -E 's/minSdk *= *flutter\.minSdkVersion/minSdk = 21\n        multiDexEnabled = true/' "$F"
+          else
+            sed -i -E 's/minSdkVersion +flutter\.minSdkVersion/minSdkVersion 21\n        multiDexEnabled true/' "$F"
+          fi
+          grep -n -i "minSdk\|multiDex" "$F"
+
+      - name: Signing key (from GitHub Secrets) - so every APK installs over the previous one
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::warning::KEYSTORE secrets not found - APK will be signed with the debug key (it will NOT install as an update over an older build)"
+            echo "SIGNED=no" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/emusic-release.jks"
+          echo "EMUSIC_KEYSTORE=$RUNNER_TEMP/emusic-release.jks" >> "$GITHUB_ENV"
+          echo "EMUSIC_STORE_PASS=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "EMUSIC_KEY_ALIAS=emusic" >> "$GITHUB_ENV"
+          echo "SIGNED=yes" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import glob, sys
+          cands = glob.glob('build_app/android/app/build.gradle.kts') + glob.glob('build_app/android/app/build.gradle')
+          f = cands[0]
+          s = open(f).read()
+          if f.endswith('.kts'):
+              block = '''    signingConfigs {
+                  create("release") {
+                      storeFile = file(System.getenv("EMUSIC_KEYSTORE") ?: "missing.jks")
+                      storePassword = System.getenv("EMUSIC_STORE_PASS")
+                      keyAlias = System.getenv("EMUSIC_KEY_ALIAS")
+                      keyPassword = System.getenv("EMUSIC_STORE_PASS")
+                  }
+              }
+
+          '''
+              new = s.replace('    buildTypes {', block + '    buildTypes {', 1)
+              new = new.replace('signingConfig = signingConfigs.getByName("debug")', 'signingConfig = signingConfigs.getByName("release")')
+              ok = 'getByName("release")' in new and 'create("release")' in new
+          else:
+              block = '''    signingConfigs {
+                  release {
+                      storeFile file(System.getenv("EMUSIC_KEYSTORE") ?: "missing.jks")
+                      storePassword System.getenv("EMUSIC_STORE_PASS")
+                      keyAlias System.getenv("EMUSIC_KEY_ALIAS")
+                      keyPassword System.getenv("EMUSIC_STORE_PASS")
+                  }
+              }
+
+          '''
+              new = s.replace('    buildTypes {', block + '    buildTypes {', 1)
+              new = new.replace('signingConfig signingConfigs.debug', 'signingConfig signingConfigs.release')
+              ok = 'signingConfigs.release' in new and 'release {' in new
+          if not ok:
+              print('Gradle signing patch could not be applied:', f)
+              sys.exit(1)
+          open(f, 'w').write(new)
+          print('Signing patch applied:', f)
+          PY
+
+      - name: Packages
+        working-directory: build_app
+        run: flutter pub get
+
+      - name: Plugin patch (proguard-android.txt -> optimize) - also safe for AGP 9
+        run: |
+          grep -rl "proguard-android.txt" "$HOME/.pub-cache/hosted/pub.dev" --include=build.gradle --include=build.gradle.kts 2>/dev/null | while read -r f; do
+            sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g" "$f"
+            echo "patched: $f"
+          done || true
+
+      - name: Analyze (report only - does not stop the build)
+        working-directory: build_app
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings || true
+
+      - name: APK build (small size - one APK per processor, no x86)
+        working-directory: build_app
+        run: flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64 --build-number=${{ github.run_number }} --build-name=1.0.${{ github.run_number }} --obfuscate --split-debug-info=build/symbols ${{ inputs.no_shrink && '--no-shrink' || '' }}
+
+      - name: APK names, size and signing report
+        run: |
+          O=build_app/build/app/outputs/flutter-apk
+          ls -lh "$O"
+          cp "$O/app-arm64-v8a-release.apk" EMusicPro-arm64.apk
+          if [ -f "$O/app-armeabi-v7a-release.apk" ]; then cp "$O/app-armeabi-v7a-release.apk" EMusicPro-armv7.apk; fi
+          {
+            echo "### APK size"
+            ls -lh EMusicPro-*.apk | awk '{print "- " $9 ": **" $5 "**"}'
+            echo "### Signing"
+            echo "- Signed with permanent key: **$SIGNED**"
+            APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n1)
+            if [ -n "$APKSIGNER" ]; then
+              echo "- Certificate: \`$("$APKSIGNER" verify --print-certs EMusicPro-arm64.apk 2>/dev/null | grep -i 'SHA-256' | head -n1)\`"
+            fi
+            echo "- (The certificate SHA-256 must be the same in every build for updates to install)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EMusicPro-apk
+          path: EMusicPro-*.apk
+          if-no-files-found: error
+
+      - name: Create Release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: EMusicPro-*.apk
+          
