@@ -131,6 +131,40 @@ jobs:
         working-directory: build_app
         run: flutter pub get
 
+      - name: Plugin patch 2 (namespace missing in old plugins, e.g. vosk_flutter_2) - AGP 8+ needs it
+        run: |
+          python3 - <<'PY'
+          import os, re, glob
+          root = os.path.expanduser('~/.pub-cache')
+          files = glob.glob(root + '/hosted/*/*/android/build.gradle') + glob.glob(root + '/hosted/*/*/android/build.gradle.kts') + glob.glob(root + '/git/*/android/build.gradle') + glob.glob(root + '/git/*/android/build.gradle.kts')
+          for f in sorted(set(files)):
+              try:
+                  s = open(f, encoding='utf-8').read()
+              except Exception as e:
+                  print('skip (read error):', f, e); continue
+              if re.search(r'^\s*namespace\s*[= ]\s*[\'"]', s, re.M):
+                  continue
+              d = os.path.dirname(f)
+              ns = None
+              mf = os.path.join(d, 'src', 'main', 'AndroidManifest.xml')
+              if os.path.exists(mf):
+                  m = re.search(r'package\s*=\s*"([^"]+)"', open(mf, encoding='utf-8').read())
+                  if m: ns = m.group(1)
+              if not ns:
+                  m = re.search(r'^\s*group\s*=?\s*[\'"]([^\'"]+)[\'"]', s, re.M)
+                  if m: ns = m.group(1)
+              if not ns:
+                  ns = 'plugin.' + re.sub(r'[^a-z0-9_]', '_', os.path.basename(os.path.dirname(d)).lower())
+              new, n = re.subn(r'(^\s*android\s*\{)', lambda m: m.group(1) + '\n    namespace = "' + ns + '"', s, count=1, flags=re.M)
+              if n == 1:
+                  open(f, 'w', encoding='utf-8').write(new)
+                  print('namespace added:', ns, '->', f)
+              else:
+                  print('WARNING: android block not found:', f)
+          PY
+          # old Kotlin/Java target mismatch in plugins - warning only, no error
+          echo "kotlin.jvm.target.validation.mode=warning" >> build_app/android/gradle.properties
+
       - name: Plugin patch (proguard-android.txt -> optimize) - also safe for AGP 9
         run: |
           grep -rl "proguard-android.txt" "$HOME/.pub-cache/hosted/pub.dev" --include=build.gradle --include=build.gradle.kts 2>/dev/null | while read -r f; do
