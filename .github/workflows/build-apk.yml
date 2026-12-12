@@ -2,11 +2,6 @@ name: Build APK
 
 on:
   workflow_dispatch:        # Actions tab -> "Run workflow" button
-    inputs:
-      no_shrink:
-        description: 'Turn ON if songs/videos do not play or the app crashes (APK gets bigger)'
-        type: boolean
-        default: false
   push:
     tags: ['v*']            # v1.0, v1.1 ... creating a tag also creates a Release
 
@@ -203,9 +198,9 @@ jobs:
         working-directory: build_app
         run: flutter analyze --no-fatal-infos --no-fatal-warnings || true
 
-      - name: APK build (small size - one APK per processor, no x86)
+      - name: APK build (one APK per processor, no x86; --no-shrink = R8 does not strip plugin classes, app opens safely)
         working-directory: build_app
-        run: flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64 --build-number=${{ github.run_number }} --build-name=1.0.${{ github.run_number }} --obfuscate --split-debug-info=build/symbols ${{ inputs.no_shrink && '--no-shrink' || '' }}
+        run: flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64 --build-number=${{ github.run_number }} --build-name=1.0.${{ github.run_number }} --obfuscate --split-debug-info=build/symbols --no-shrink
 
       - name: APK names, size and signing report
         run: |
