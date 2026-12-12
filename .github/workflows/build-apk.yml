@@ -165,6 +165,33 @@ jobs:
           # old Kotlin/Java target mismatch in plugins - warning only, no error
           echo "kotlin.jvm.target.validation.mode=warning" >> build_app/android/gradle.properties
 
+      - name: Plugin patch 3 (vosk_flutter_2 asks for minSdk 30 - lower it to 21 so older phones stay supported)
+        env:
+          VOSK_MIN_SDK: '21'   # change to 30 only if voice control crashes on old phones (then the app needs Android 11+)
+        run: |
+          python3 - <<'PY'
+          import os, re, glob
+          target = os.environ.get('VOSK_MIN_SDK', '21')
+          root = os.path.expanduser('~/.pub-cache')
+          dirs = glob.glob(root + '/hosted/*/vosk_flutter*/android') + glob.glob(root + '/git/*/android')
+          for d in sorted(set(dirs)):
+              if 'vosk' not in d:
+                  continue
+              files = [os.path.join(d, n) for n in ('build.gradle', 'build.gradle.kts')]
+              files += glob.glob(d + '/src/*/AndroidManifest.xml')
+              for f in files:
+                  if not os.path.exists(f):
+                      continue
+                  s = open(f, encoding='utf-8').read()
+                  if f.endswith('.xml'):
+                      new = re.sub(r'(android:minSdkVersion\s*=\s*")\d+(")', r'\g<1>' + target + r'\2', s)
+                  else:
+                      new = re.sub(r'(\bminSdk(?:Version)?\b\s*=?\s*)\d+', r'\g<1>' + target, s)
+                  if new != s:
+                      open(f, 'w', encoding='utf-8').write(new)
+                      print('minSdk ->', target, ':', f)
+          PY
+
       - name: Plugin patch (proguard-android.txt -> optimize) - also safe for AGP 9
         run: |
           grep -rl "proguard-android.txt" "$HOME/.pub-cache/hosted/pub.dev" --include=build.gradle --include=build.gradle.kts 2>/dev/null | while read -r f; do
